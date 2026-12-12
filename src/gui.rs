@@ -23,7 +23,7 @@ use nwd::NwgUi;
 use nwg::NativeUi;
 
 use crate::audio::AudioOutput;
-use crate::bridge::Bridge;
+use crate::bridge::{Bridge, BridgeEvents};
 use crate::config::{self, Config};
 use crate::dialog::show_error_box;
 use crate::{hid, single_instance, SAMPLE_RATE};
@@ -82,15 +82,46 @@ struct ConfigSelections {
 /// 后台线程 → GUI 主线程的通道消息。运行状态/电量只对所属代次有效。
 enum Msg {
     Log(String),
+    Failure {
+        generation: u64,
+        message: String,
+    },
     Running {
         generation: u64,
         running: bool,
+    },
+    Link {
+        generation: u64,
+        connected: bool,
     },
     Battery {
         generation: u64,
         pct: u8,
         charging: bool,
     },
+}
+
+// 在首次读取配置前接入，发布版没有控制台也能在日志面板看到底层警告。
+struct GuiLogger {
+    tx: mpsc::Sender<Msg>,
+    terminal: Box<simplelog::TermLogger>,
+}
+
+impl log::Log for GuiLogger {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.terminal.log(record);
+        if record.level() <= log::Level::Warn {
+            let _ = self
+                .tx
+                .send(Msg::Log(format!("[{}] {}", record.level(), record.args())));
+        }
+    }
+    fn flush(&self) {
+        self.terminal.flush();
+    }
 }
 
 struct RunningUpdate {
@@ -492,8 +523,26 @@ pub struct GuiApp {
 impl GuiApp {
     /// 在 build_ui 之前初始化运行态 (读配置, 建通道, 准备下拉框数据)。
     fn pre_build(state: &mut AppState, autostart: bool) {
-        let cfg = Config::load();
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let logger = GuiLogger {
+            tx: tx.clone(),
+            terminal: simplelog::TermLogger::new(
+                log::LevelFilter::Info,
+                simplelog::Config::default(),
+                simplelog::TerminalMode::Mixed,
+                simplelog::ColorChoice::Auto,
+            ),
+        };
+        if log::set_boxed_logger(Box::new(logger)).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        let (cfg, loaded) = Config::load_checked();
         state.load_config(&cfg);
+        // 读取异常时显示窗口，避免开机自动将默认设置写回，或意外从扬声器播放语音。
+        let autostart = autostart && loaded;
+        if !loaded {
+            log::warn!("已暂停自动启动，请检查配置文件或确认设置后手动启动。");
+        }
 
         // 热键下拉框数据 (无 + 仅语音 + HOTKEY_NAMES)
         let mut hk = vec![
@@ -502,11 +551,14 @@ impl GuiApp {
             VOLUME_WHEEL.to_string(),
         ];
         hk.extend(crate::hotkey::HOTKEY_NAMES.iter().map(|s| s.to_string()));
+        for key in [&state.hotkey_fwd, &state.hotkey_bwd] {
+            if !hk.contains(key) {
+                hk.push(key.clone());
+            }
+        }
         state.hotkey_items = hk;
         state.driver_items = vec!["sendinput".to_string(), "interception".to_string()];
 
-        // 建通道
-        let (tx, rx) = mpsc::channel::<Msg>();
         state.msg_tx = Some(tx);
         state.msg_rx = Some(rx);
 
@@ -736,6 +788,53 @@ impl GuiApp {
         }
     }
 
+    fn watch_taskbar(&self) -> Result<nwg::RawEventHandler, nwg::NwgError> {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::{
+                Shell::{
+                    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+                    NIM_MODIFY, NOTIFYICONDATAW,
+                },
+                WindowsAndMessaging::{
+                    RegisterWindowMessageW, ShowWindow, HICON, SW_SHOW, WM_USER,
+                },
+            },
+        };
+        let created = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
+        if created == 0 {
+            return Err(nwg::NwgError::events_binding("TaskbarCreated"));
+        }
+        let icon = self.small_icon.handle;
+        nwg::bind_raw_event_handler(&self.window.handle, 0x4d4d_5452, move |raw, msg, _, _| {
+            if msg == created {
+                // NWG 1.0.13 使用父窗口、uID=0 和 NWG_TRAY (WM_USER + 102)。
+                // Explorer 重启时原图标已丢失，set_visibility 只能修改已有图标。
+                let mut data = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(raw.cast()),
+                    hIcon: HICON(icon.cast()),
+                    uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+                    uCallbackMessage: WM_USER + 102,
+                    ..Default::default()
+                };
+                let tip = windows::core::w!("MouseMic · AJAZZ 语音鼠标");
+                // SAFETY: 字符串为静态 UTF-16，窗口和图标由 GUI 持有至回调解绑。
+                unsafe {
+                    let text = tip.as_wide();
+                    data.szTip[..text.len()].copy_from_slice(text);
+                    if !Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+                        && !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+                    {
+                        log::warn!("托盘图标恢复失败，已显示主窗口。");
+                        let _ = ShowWindow(data.hWnd, SW_SHOW);
+                    }
+                }
+            }
+            None
+        })
+    }
+
     fn tray_toggle_win(&self) {
         if self.window.visible() {
             self.hide_to_tray();
@@ -939,6 +1038,22 @@ impl GuiApp {
             for m in msgs {
                 match m {
                     Msg::Log(line) => self.append_log(&line),
+                    Msg::Failure {
+                        generation,
+                        message,
+                    } => {
+                        if self.state.borrow().active_generation == Some(generation) {
+                            self.append_log(&message);
+                            if !self.window.visible() {
+                                self.tray.show(
+                                    "请打开主窗口查看日志，检查设备后重新启动桥接。",
+                                    Some("MouseMic 桥接出错"),
+                                    Some(nwg::TrayNotificationFlags::ERROR_ICON),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     Msg::Running {
                         generation,
                         running,
@@ -953,6 +1068,20 @@ impl GuiApp {
                             }
                             self.update_run_state_ui(running);
                         }
+                    }
+                    Msg::Link {
+                        generation,
+                        connected,
+                    } => {
+                        if self.state.borrow().active_generation != Some(generation) {
+                            continue;
+                        }
+                        self.clear_battery();
+                        self.lbl_status.set_text(if connected {
+                            "桥接服务运行中"
+                        } else {
+                            "等待鼠标连接…"
+                        });
                     }
                     Msg::Battery {
                         generation,
@@ -995,8 +1124,15 @@ impl GuiApp {
         self.m_start.set_enabled(!running);
         self.m_stop.set_enabled(running);
         if !running {
-            self.lbl_battery.set_text("鼠标电量  --");
+            self.clear_battery();
         }
+    }
+
+    fn clear_battery(&self) {
+        self.lbl_battery.set_text("鼠标电量  --");
+        let mut st = self.state.borrow_mut();
+        st.battery_low_notified = false;
+        st.battery_full_notified = false;
     }
 
     /// 电池状态更新: 低电量(<10%)与充满(100%充电中)时弹托盘气泡提醒,
@@ -1338,10 +1474,9 @@ impl GuiApp {
             } else {
                 "设置已保存，启动桥接即可使用。"
             }),
-            Err(e) => {
+            Err(_) => {
                 self.lbl_run_hint
                     .set_text("设置保存失败，详情见日志；本次启动仍可使用当前设置。");
-                self.append_log(&format!("配置保存失败 (本次设置仍可用于桥接): {}", e));
             }
         }
         cfg
@@ -1412,6 +1547,12 @@ impl GuiApp {
             .set_text("正在初始化音频输出与桥接服务，请稍候。");
 
         let handle = std::thread::spawn(move || {
+            let failure = |message| {
+                let _ = msg_tx.send(Msg::Failure {
+                    generation,
+                    message,
+                });
+            };
             let log_tx2 = msg_tx.clone();
             let log = move |m: &str| {
                 let _ = log_tx2.send(Msg::Log(m.to_string()));
@@ -1439,21 +1580,31 @@ impl GuiApp {
                                 generation,
                                 running: true,
                             });
-                            if let Err(e) = bridge.run(
+                            let link = |connected| {
+                                let _ = msg_tx.send(Msg::Link {
+                                    generation,
+                                    connected,
+                                });
+                            };
+                            if let Err(e) = bridge.run_monitored(
                                 &mut sink,
                                 &|| audio.diagnostics(),
                                 &stop,
                                 debug,
-                                &log,
-                                &battery_cb,
+                                BridgeEvents {
+                                    log: &log,
+                                    battery: &battery_cb,
+                                    link: &link,
+                                    output_error: &|| audio.take_error(),
+                                },
                             ) {
-                                log(&format!("桥接错误: {}", e));
+                                failure(format!("桥接错误: {e}"));
                             }
                         }
-                        Err(e) => log(&format!("连接失败: {}", e)),
+                        Err(e) => failure(format!("连接失败: {e}")),
                     }
                 }
-                Err(e) => log(&format!("音频设备错误: {}", e)),
+                Err(e) => failure(format!("音频设备错误: {e}")),
             }
             let _ = msg_tx.send(Msg::Running {
                 generation,
@@ -1471,12 +1622,6 @@ impl GuiApp {
             let _ = h.join();
         }
         self.update_run_state_ui(false);
-        self.lbl_battery.set_text("鼠标电量  --");
-        {
-            let mut st = self.state.borrow_mut();
-            st.battery_low_notified = false;
-            st.battery_full_notified = false;
-        }
         self.append_log("桥接已停止。");
     }
 }
@@ -1521,7 +1666,14 @@ pub fn run(autostart: bool) {
     // 计时器由 post_build 启动, 初始化不能依赖首次 tick。
     _ui.post_build();
     // _ui 必须保留到 dispatch 结束 (持有 GuiApp 的所有权)。
+    let taskbar = _ui.watch_taskbar();
+    if let Err(e) = &taskbar {
+        log::warn!("无法监听托盘重建通知: {e}");
+    }
     nwg::dispatch_thread_events();
+    if let Ok(handler) = taskbar {
+        let _ = nwg::unbind_raw_event_handler(&handler);
+    }
 }
 
 #[cfg(test)]

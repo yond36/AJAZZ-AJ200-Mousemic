@@ -101,12 +101,24 @@ impl MsbcDecoder {
     /// 注意: sbc_decode 在标准 mSBC 帧上**不会** panic (与 mini_sbc 的 i32 溢出
     /// bug 无关), 故无需 catch_unwind。
     pub fn decode_frame(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        self.decode_bytes(payload).map(Vec::from)
+    }
+
+    /// 实时路径使用固定大小的帧，避免每 7.5ms 分配两次堆内存。
+    pub(crate) fn decode_samples(&mut self, payload: &[u8]) -> Option<[i16; MSBC_CODESIZE / 2]> {
+        let bytes = self.decode_bytes(payload)?;
+        Some(std::array::from_fn(|i| {
+            i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+        }))
+    }
+
+    fn decode_bytes(&mut self, payload: &[u8]) -> Option<[u8; MSBC_CODESIZE]> {
         if payload.len() != MSBC_FRAME_LEN {
             // 只接受完整 57 字节帧; 截断帧补零会被 sbc 误读为有效帧。
             return None;
         }
 
-        let mut out = vec![0u8; MSBC_CODESIZE];
+        let mut out = [0u8; MSBC_CODESIZE];
         let mut written: usize = 0;
         // SAFETY: sbc, out, written 均为本函数局部可变内存; 长度参数正确。
         let rc = unsafe {
@@ -155,6 +167,25 @@ mod tests {
         assert_eq!(dec.codesize, 240, "每帧应输出 240 字节 PCM");
         assert_eq!(dec.framelen, 57, "每帧应输入 57 字节 mSBC");
         assert!(MsbcDecoder::available(), "静态库始终可用");
+    }
+
+    #[test]
+    fn realtime_samples_match_all_golden_frames() {
+        let frames = include_bytes!("../tests/data/msbc_frames.bin");
+        let expected = include_bytes!("../tests/data/pcm_ref.s16le");
+        assert_eq!(frames.len(), 240 * MSBC_FRAME_LEN);
+        assert_eq!(expected.len(), 240 * MSBC_CODESIZE);
+        let mut dec = MsbcDecoder::new().unwrap();
+        for (frame, reference) in frames
+            .chunks_exact(MSBC_FRAME_LEN)
+            .zip(expected.chunks_exact(MSBC_CODESIZE))
+        {
+            let samples = dec.decode_samples(frame).unwrap();
+            assert!(samples
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .eq(reference.iter().copied()));
+        }
     }
 
     #[test]

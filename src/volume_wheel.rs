@@ -10,6 +10,9 @@
 //! Injected mouse events bypass this feature. SendInput is subject to UIPI;
 //! elevated applications may reject replayed clicks. Windows can also silently
 //! remove a low-level hook that exceeds its timeout. Use one active instance.
+//! Desktop/session changes and removal of any mouse cancel the whole chord.
+//! Without an observed interruption, a lost release is indistinguishable from
+//! a long hold: Windows may omit swallowed downs from asynchronous key state.
 
 use std::{
     cell::RefCell,
@@ -89,6 +92,9 @@ impl VolumeWheel {
                         post_failed: false,
                     });
                 });
+                // Register before installing the low-level hook so registration
+                // can never delay a mouse callback.
+                let notifications = notifications::Guard::install();
                 let installed = (|| -> Result<HookGuard> {
                     let module = unsafe { GetModuleHandleW(None) }
                         .context("volume wheel: GetModuleHandleW failed")?;
@@ -110,6 +116,7 @@ impl VolumeWheel {
                         let _ = ready_tx.send(Err(error));
                     }
                 }
+                drop(notifications);
                 HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
             })
             .context("volume wheel: could not spawn hook thread")?;
@@ -200,6 +207,253 @@ thread_local! {
     static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
+// Both callbacks run on the hook thread. Advance the same generation as
+// VolumeWheel::reset so even queued clicks/steps are discarded. No wake-up is
+// needed: the next mouse callback and the message loop both check it first.
+fn input_interrupted() {
+    HOOK_STATE.with(|slot| {
+        if let Ok(slot) = slot.try_borrow() {
+            if let Some(context) = slot.as_ref() {
+                context.generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    });
+}
+
+mod notifications {
+    use std::mem::size_of;
+    use windows::{
+        core::w,
+        Win32::{
+            Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_MOUSE,
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            System::RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            },
+            UI::{
+                Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+                Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, RegisterDeviceNotificationW,
+                    UnregisterDeviceNotification, DBT_DEVICEREMOVECOMPLETE,
+                    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
+                    DEV_BROADCAST_DEVICEINTERFACE_W, EVENT_SYSTEM_DESKTOPSWITCH, HDEVNOTIFY,
+                    HWND_MESSAGE, WINEVENT_OUTOFCONTEXT, WM_DEVICECHANGE, WM_WTSSESSION_CHANGE,
+                },
+            },
+        },
+    };
+
+    #[derive(Default)]
+    pub(super) struct Guard {
+        desktop: HWINEVENTHOOK,
+        window: HWND,
+        session: bool,
+        mouse: Option<HDEVNOTIFY>,
+    }
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            // Each source is independent. For example, Remote Desktop Services
+            // may not yet be ready at logon.
+            let desktop = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    None,
+                    Some(desktop_switched),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if desktop.is_invalid() {
+                log::warn!("volume wheel: desktop switch notifications unavailable");
+            }
+            let mut guard = Self {
+                desktop,
+                ..Default::default()
+            };
+            // A message-only window gets explicitly registered notifications,
+            // not general device broadcasts. No process-wide raw input changes.
+            let window = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    None,
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let hwnd = match window {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    log::warn!("volume wheel: notification window unavailable: {error}");
+                    return guard;
+                }
+            };
+            guard.window = hwnd;
+            if !unsafe { SetWindowSubclass(hwnd, Some(on_message), 1, 0) }.as_bool() {
+                log::warn!("volume wheel: cannot receive session and mouse notifications");
+                return guard;
+            }
+            match unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
+                Ok(()) => guard.session = true,
+                Err(error) => {
+                    log::warn!("volume wheel: session notifications unavailable: {error}")
+                }
+            }
+            let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+                dbcc_classguid: GUID_DEVINTERFACE_MOUSE,
+                ..Default::default()
+            };
+            match unsafe {
+                RegisterDeviceNotificationW(
+                    hwnd,
+                    std::ptr::from_ref(&filter).cast(),
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } {
+                Ok(handle) => guard.mouse = Some(handle),
+                Err(error) => log::warn!("volume wheel: mouse notifications unavailable: {error}"),
+            }
+            guard
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(handle) = self.mouse {
+                    let _ = UnregisterDeviceNotification(handle);
+                }
+                if self.session {
+                    let _ = WTSUnRegisterSessionNotification(self.window);
+                }
+                if !self.window.is_invalid() {
+                    let _ = RemoveWindowSubclass(self.window, Some(on_message), 1);
+                    let _ = DestroyWindow(self.window);
+                }
+                if !self.desktop.is_invalid() {
+                    let _ = UnhookWinEvent(self.desktop);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn desktop_switched(
+        _: HWINEVENTHOOK,
+        _: u32,
+        _: HWND,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+    ) {
+        super::input_interrupted();
+    }
+
+    unsafe extern "system" fn on_message(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        handle_notification(msg, wparam.0);
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    fn handle_notification(msg: u32, detail: usize) {
+        if msg == WM_WTSSESSION_CHANGE
+            || (msg == WM_DEVICECHANGE && detail == DBT_DEVICEREMOVECOMPLETE as usize)
+        {
+            super::input_interrupted();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::volume_wheel::{
+            apply_pending_reset, input_interrupted, Action, Button::Forward, Event::*, HookState,
+            State, HOOK_STATE,
+        };
+        use std::sync::atomic::Ordering;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DBT_DEVICEARRIVAL, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        };
+
+        // Use the real notification and generation paths without installing a
+        // hook, creating a window, posting messages or calling SendInput.
+        fn seed_hold() {
+            let mut state = State::new(true, false);
+            state.handle(Down(Forward));
+            state.handle(Wheel(60));
+            HOOK_STATE.with(|slot| {
+                slot.replace(Some(HookState {
+                    state,
+                    thread_id: 0,
+                    stop: Default::default(),
+                    generation: Default::default(),
+                    observed_generation: 0,
+                    post_failed: false,
+                }));
+            });
+        }
+
+        #[test]
+        fn interruption_without_release_invalidates_actions_and_passes_next_wheel() {
+            for interrupt in [
+                input_interrupted as fn(), // desktop switch
+                || handle_notification(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize),
+                || handle_notification(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize),
+                || handle_notification(WM_WTSSESSION_CHANGE, WTS_REMOTE_DISCONNECT as usize),
+                || handle_notification(WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE as usize),
+            ] {
+                seed_hold();
+                interrupt();
+                let mut hook = HOOK_STATE.with(|slot| slot.take().unwrap());
+                // Already queued actions are stale even before the next callback.
+                assert_ne!(
+                    hook.observed_generation,
+                    hook.generation.load(Ordering::Acquire)
+                );
+                hook.apply_reset();
+                assert!(!hook.state.handle(Wheel(120)).swallow);
+                assert!(!hook.state.handle(Up(Forward)).swallow);
+                hook.state.handle(Down(Forward));
+                assert_eq!(hook.state.handle(Wheel(60)).action, None);
+                assert_eq!(hook.state.handle(Wheel(60)).action, Some(Action::Volume(1)));
+            }
+        }
+
+        #[test]
+        fn idle_polls_and_device_arrival_preserve_a_normal_hold() {
+            seed_hold();
+            for _ in 0..10_000 {
+                apply_pending_reset();
+            }
+            handle_notification(WM_DEVICECHANGE, DBT_DEVICEARRIVAL as usize);
+            apply_pending_reset();
+            let mut hook = HOOK_STATE.with(|slot| slot.take().unwrap());
+            assert_eq!(hook.state.handle(Wheel(60)).action, Some(Action::Volume(1)));
+            assert_eq!(hook.state.handle(Up(Forward)).action, None);
+        }
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // Windows owns this structure for the duration of the callback.
@@ -279,6 +533,14 @@ fn message_loop(stop: &AtomicBool, generation: &AtomicUsize) {
                 return;
             }
             apply_pending_reset();
+            // Only thread messages carry our private action/stop commands.
+            if !msg.hwnd.is_invalid() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                continue;
+            }
             // Generation tags invalidate stale messages even when they precede
             // MSG_RESET in the queue. Draining them cannot discard fresh input.
             if matches!(msg.message, MSG_VOLUME | MSG_CLICK)
@@ -287,7 +549,6 @@ fn message_loop(stop: &AtomicBool, generation: &AtomicUsize) {
                 continue;
             }
             match msg.message {
-                MSG_RESET => {}
                 MSG_STOP | WM_QUIT => return,
                 MSG_CLICK => {
                     if let Some(button) = match msg.lParam.0 {
@@ -312,10 +573,7 @@ fn message_loop(stop: &AtomicBool, generation: &AtomicUsize) {
                         send_volume(steps > 0);
                     }
                 }
-                _ => unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                },
+                _ => {}
             }
         }
         let failed = HOOK_STATE.with(|slot| {

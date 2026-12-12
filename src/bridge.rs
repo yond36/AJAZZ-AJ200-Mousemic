@@ -99,24 +99,65 @@ enum HotkeyAction {
     Tap(u8),
 }
 
-#[derive(Default)]
-struct HotkeySession {
-    engaged: Option<(u8, bool)>,
+#[derive(Clone, Copy)]
+enum VoiceBinding {
+    Tail,
+    VoiceOnly,
+    Hotkey(u8, bool),
 }
 
-impl HotkeySession {
-    fn start(&mut self, binding: Option<(u8, bool)>) -> Vec<HotkeyAction> {
-        if self.engaged == binding {
+#[derive(Default)]
+struct VoiceSession {
+    engaged: Option<(u8, bool)>,
+    open: bool,
+    last_audio: f64,
+    failed: bool,
+    pending_enter: Option<Instant>,
+}
+
+impl VoiceSession {
+    fn receive(
+        &mut self,
+        decoder: &mut MsbcDecoder,
+        payload: &[u8],
+        now: f64,
+        sink: &mut dyn FnMut(&[i16]),
+    ) -> bool {
+        let Some(samples) = decoder.decode_samples(payload) else {
+            return false;
+        };
+        sink(&samples);
+        self.open = true;
+        self.last_audio = now;
+        self.pending_enter = None;
+        true
+    }
+
+    fn take_enter(&mut self, stop: &AtomicBool, delay: f64) -> bool {
+        if stop.load(Ordering::SeqCst) {
+            self.pending_enter = None;
+            return false;
+        }
+        self.pending_enter
+            .take_if(|end| end.elapsed().as_secs_f64() >= delay)
+            .is_some()
+    }
+
+    fn start(&mut self, binding: VoiceBinding) -> Vec<HotkeyAction> {
+        if self.failed {
             return Vec::new();
         }
-        // 松键事件在固件 ~0.8s 拖尾期间就会到达, 此时音频仍在流入;
-        // 若立即收尾会提前释放热键、截断目标软件正在录的语音。
-        // 按住会话只在"换键接管"时切换, 统一由音频静默超时 (finish) 收尾。
-        let Some((key, typeless)) = binding else {
-            return Vec::new();
+        // 松手后固件仍发送音频，保留原会话。仅语音键主动接管时则立即结束旧绑定。
+        let (key, typeless) = match binding {
+            VoiceBinding::Tail => return Vec::new(),
+            VoiceBinding::VoiceOnly => return self.finish().into_iter().collect(),
+            VoiceBinding::Hotkey(key, typeless) => (key, typeless),
         };
+        if self.engaged == Some((key, typeless)) {
+            return Vec::new();
+        }
         let mut actions: Vec<_> = self.finish().into_iter().collect();
-        self.engaged = binding;
+        self.engaged = Some((key, typeless));
         actions.push(if typeless {
             HotkeyAction::Tap(key)
         } else {
@@ -133,6 +174,27 @@ impl HotkeySession {
                 HotkeyAction::Release(key)
             }
         })
+    }
+}
+
+pub(crate) struct BridgeEvents<'a> {
+    pub log: &'a dyn Fn(&str),
+    pub battery: &'a dyn Fn(u8, bool),
+    pub link: &'a dyn Fn(bool),
+    pub output_error: &'a dyn Fn() -> Option<String>,
+}
+
+impl BridgeEvents<'_> {
+    fn stopping(&self, stop: &AtomicBool) -> anyhow::Result<bool> {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        if let Some(error) = (self.output_error)() {
+            return Err(anyhow!(
+                "音频输出中断: {error}。请检查输出设备并重新启动桥接。"
+            ));
+        }
+        Ok(false)
     }
 }
 
@@ -169,22 +231,16 @@ pub struct Bridge {
     n_dec_ok: u64,
     n_dec_fail: u64,
     fail_streak: u32,
-    last_audio: f64,
-    hotkey_session: HotkeySession,
+    voice: VoiceSession,
     active_key: Option<u8>, // 0x08=forward, 0x04=backward
     last_probe: f64,
     link_retry: LinkRetry,
-    audio_started: bool,
     start: Instant,
     auto_enter: bool,
     auto_enter_mode: String,
     auto_enter_delay: f64,
-    voice_ended_at: Option<Instant>,
-    auto_enter_sent: bool,
     typeless_fwd: bool,
     typeless_bwd: bool,
-    /// 本轮语音是否来过包 (用于会话结束时补发一次 AI 配置, 见 run 末尾)。
-    session_open: bool,
     /// 上次空闲重握手时间 (秒, start 基准), 防止空闲刷新连击。
     last_idle_arm: f64,
     /// 连接成功后补一次电量刷新 (连接时那次握手拿不到上报, 隔 10s 再做一次)。
@@ -253,21 +309,16 @@ impl Bridge {
             n_dec_ok: 0,
             n_dec_fail: 0,
             fail_streak: 0,
-            last_audio: 0.0,
-            hotkey_session: HotkeySession::default(),
+            voice: VoiceSession::default(),
             active_key: None,
             last_probe: 0.0,
             link_retry: LinkRetry::default(),
-            audio_started: false,
             start: Instant::now(),
             auto_enter: config.auto_enter,
             auto_enter_mode: config.auto_enter_mode.clone(),
             auto_enter_delay: config.auto_enter_delay,
-            voice_ended_at: None,
-            auto_enter_sent: false,
             typeless_fwd: config.typeless_fwd,
             typeless_bwd: config.typeless_bwd,
-            session_open: false,
             last_idle_arm: 0.0,
             need_post_connect_refresh: false,
         })
@@ -278,17 +329,9 @@ impl Bridge {
             volume.reset();
         }
         self.finish_hotkey_session();
-        if let Some(hk) = &mut self.hotkey_fwd {
-            hk.release();
-        }
-        if let Some(hk) = &mut self.hotkey_bwd {
-            hk.release();
-        }
+        self.release_held_keys();
         self.active_key = None;
-        self.session_open = false;
-        self.voice_ended_at = None;
-        self.auto_enter_sent = true;
-        self.last_audio = 0.0;
+        self.voice = VoiceSession::default();
         self.fail_streak = 0;
         self.need_post_connect_refresh = false;
         // 仅在确有关联设备 (已知链路) 时才发禁用命令: current_path 为空说明本就
@@ -296,7 +339,9 @@ impl Bridge {
         if self.current_path.is_some() {
             if let Some(ctrl) = self.cmd.as_ref().or(self.control.as_ref()) {
                 // 发送禁用 AI 键命令, 恢复前进/后退默认行为
-                hid::ai_off(ctrl);
+                if !hid::ai_off(ctrl) {
+                    log::warn!("恢复鼠标默认侧键失败，请检查连接并重新启停桥接。");
+                }
             }
         }
         self.decoder = None;
@@ -386,13 +431,14 @@ impl Bridge {
         false
     }
 
-    fn poll_link(&mut self, stop: &AtomicBool, debug: bool, log: &dyn Fn(&str)) {
+    fn poll_link(&mut self, stop: &AtomicBool, debug: bool, events: &BridgeEvents<'_>) {
+        let log = events.log;
         let now = self.start.elapsed().as_secs_f64();
         if now - self.last_probe < PROBE_INTERVAL || stop.load(Ordering::SeqCst) {
             return;
         }
         self.last_probe = now;
-        if self.session_open && now - self.last_audio < crate::HOTKEY_IDLE_TIMEOUT {
+        if self.voice.open && now - self.voice.last_audio < crate::HOTKEY_IDLE_TIMEOUT {
             return;
         }
         if !self.reenumerate(log) {
@@ -400,12 +446,21 @@ impl Bridge {
         }
         let candidates = hid::priority_order(&self.api, &self.wired, &self.wireless, None);
         self.link_retry.retain_present(&candidates);
+        if self.consumer.is_none() {
+            if let Some(audio) = self.audio.as_ref() {
+                self.consumer = hid::consumer_for_audio(&self.api, audio, self.current_pid);
+                if self.consumer.is_some() {
+                    log("鼠标按键接口已恢复。");
+                }
+            }
+        }
         if self
             .current_path
             .as_ref()
             .is_some_and(|path| !candidates.iter().any(|d| &d.path == path))
         {
             log("鼠标已断开, 等待重新连接...");
+            (events.link)(false);
             self.disconnect();
         }
         let target = preferred_link(
@@ -434,9 +489,10 @@ impl Bridge {
             return;
         }
         if self.connect_candidate(target, stop, debug, log) {
+            (events.link)(true);
             log(&format!("已连接 ({}模式)。", self.mode_label()));
         } else if !stop.load(Ordering::SeqCst) {
-            log("候选链路连接失败, 保留当前连接并稍后重试。");
+            log("候选链路连接失败，稍后重试。");
         }
         self.last_probe = self.start.elapsed().as_secs_f64();
     }
@@ -526,14 +582,6 @@ impl Bridge {
     }
 
     /// 判断指定键是否启用 typeless 模式。
-    fn is_typeless(&self, key: u8) -> bool {
-        match key {
-            0x08 => self.typeless_fwd,
-            0x04 => self.typeless_bwd,
-            _ => false,
-        }
-    }
-
     /// 从 Consumer Control 接口读 0x0C 按键事件，设置 active_key。
     /// 每个主循环迭代开始时调用一次 (非阻塞, timeout=0), 保证长语音期间
     /// 按键按下事件不会被音频包饿死; 释放动作统一由"音频停止后"超时路径处理。
@@ -557,9 +605,15 @@ impl Bridge {
                             events.push((buf[1], buf[2]));
                         }
                     }
-                    _ => {
-                        break;
-                    } // 无数据 (Ok(0)) 或错误: 结束本轮排空
+                    Ok(_) => break,
+                    Err(e) => {
+                        log::warn!("鼠标按键接口读取失败，将在下次探测时重试: {e}");
+                        self.consumer = None;
+                        self.active_key = None;
+                        self.voice.pending_enter = None;
+                        self.finish_hotkey_session();
+                        return;
+                    }
                 }
             }
         }
@@ -574,48 +628,68 @@ impl Bridge {
         }
     }
 
-    fn apply_hotkey_action(&mut self, action: HotkeyAction) {
+    fn release_held_keys(&mut self) -> bool {
+        let mut released = true;
+        for hk in [&mut self.hotkey_fwd, &mut self.hotkey_bwd]
+            .into_iter()
+            .flatten()
+        {
+            released &= hk.try_release();
+        }
+        released
+    }
+
+    fn apply_hotkey_action(&mut self, action: HotkeyAction) -> bool {
+        // 上轮有未释放的组合键时，清理成功前不能开始另一组输入。
+        let ready = matches!(action, HotkeyAction::Release(_)) || self.release_held_keys();
         let key = match action {
             HotkeyAction::Press(key) | HotkeyAction::Release(key) | HotkeyAction::Tap(key) => key,
         };
         let hotkey = match key {
-            0x08 => &mut self.hotkey_fwd,
-            0x04 => &mut self.hotkey_bwd,
-            _ => return,
+            0x08 => self.hotkey_fwd.as_mut(),
+            0x04 => self.hotkey_bwd.as_mut(),
+            _ => None,
         };
-        if let Some(hotkey) = hotkey {
-            match action {
-                HotkeyAction::Press(_) => hotkey.press(),
-                HotkeyAction::Release(_) => hotkey.release(),
-                HotkeyAction::Tap(_) => hotkey.tap(),
-            }
+        let ok = ready
+            && hotkey.is_some_and(|hk| match action {
+                HotkeyAction::Press(_) => hk.try_press(),
+                HotkeyAction::Release(_) => hk.try_release(),
+                HotkeyAction::Tap(_) => hk.try_tap(),
+            });
+        if !ok {
+            // 起始动作失败后禁止逐帧重试，尤其不能再发一次短按或自动回车。
+            self.voice.engaged = None;
+            self.voice.failed = true;
+            self.voice.pending_enter = None;
+            self.release_held_keys();
         }
+        ok
     }
 
     fn finish_hotkey_session(&mut self) -> bool {
-        if let Some(action) = self.hotkey_session.finish() {
-            self.apply_hotkey_action(action);
-            true
-        } else {
-            false
-        }
+        self.voice
+            .finish()
+            .is_some_and(|action| self.apply_hotkey_action(action))
     }
 
     fn start_hotkey_session(&mut self, debug: bool, log: &dyn Fn(&str)) {
-        let Some(key) = self.active_key else {
-            return;
+        let binding = match self.active_key {
+            Some(0x08) if self.hotkey_fwd.is_some() => {
+                VoiceBinding::Hotkey(0x08, self.typeless_fwd)
+            }
+            Some(0x04) if self.hotkey_bwd.is_some() => {
+                VoiceBinding::Hotkey(0x04, self.typeless_bwd)
+            }
+            Some(_) => VoiceBinding::VoiceOnly,
+            None => VoiceBinding::Tail,
         };
-        let has_hotkey = match key {
-            0x08 => self.hotkey_fwd.is_some(),
-            0x04 => self.hotkey_bwd.is_some(),
-            _ => false,
-        };
-        let binding = has_hotkey.then_some((key, self.is_typeless(key)));
-        for action in self.hotkey_session.start(binding) {
+        for action in self.voice.start(binding) {
             if debug {
                 log(&format!("热键会话: {:?}", action));
             }
-            self.apply_hotkey_action(action);
+            if !self.apply_hotkey_action(action) {
+                break;
+            }
         }
     }
 
@@ -628,52 +702,90 @@ impl Bridge {
         log: &dyn Fn(&str),
         battery_cb: &dyn Fn(u8, bool),
     ) -> anyhow::Result<()> {
-        if !self.connect_initial(stop, debug, log) {
-            self.disconnect();
-            if stop.load(Ordering::SeqCst) {
+        self.run_monitored(
+            sink,
+            diag,
+            stop,
+            debug,
+            BridgeEvents {
+                log,
+                battery: battery_cb,
+                link: &|_| {},
+                output_error: &|| None,
+            },
+        )
+    }
+
+    pub(crate) fn run_monitored(
+        &mut self,
+        sink: &mut dyn FnMut(&[i16]),
+        diag: &dyn Fn() -> (usize, usize),
+        stop: &AtomicBool,
+        debug: bool,
+        events: BridgeEvents<'_>,
+    ) -> anyhow::Result<()> {
+        let result = self.pump(sink, diag, stop, debug, &events);
+        // 包括输出流故障和启动中取消，所有出口都先卸载滚轮，再收尾按键和固件。
+        self.volume_wheel.take();
+        self.disconnect();
+        if self.n_pkts > 0 {
+            (events.log)(&format!("已处理 {} 个语音包。", self.n_pkts));
+        }
+        result
+    }
+
+    fn pump(
+        &mut self,
+        sink: &mut dyn FnMut(&[i16]),
+        diag: &dyn Fn() -> (usize, usize),
+        stop: &AtomicBool,
+        debug: bool,
+        events: &BridgeEvents<'_>,
+    ) -> anyhow::Result<()> {
+        let log = events.log;
+        if events.stopping(stop)? {
+            return Ok(());
+        }
+        if self.connect_initial(stop, debug, log) {
+            (events.link)(true);
+            log(&format!(
+                "已连接 ({}模式), 等待语音键...",
+                self.mode_label()
+            ));
+        } else if !stop.load(Ordering::SeqCst) {
+            (events.link)(false);
+            log("未找到可用的鼠标音频接口，正在等待设备连接…");
+        }
+        // 开机时接收器可能尚未就绪。复用带退避的枚举流程，首次连接前不安装全局钩子。
+        while self.audio.is_none() {
+            if events.stopping(stop)? || !hid::wait_or_stop(stop, Duration::from_millis(100)) {
                 return Ok(());
             }
-            return Err(anyhow::anyhow!(
-                "未找到可用的鼠标音频 HID 接口。请确认鼠标已连接。"
-            ));
+            self.poll_link(stop, debug, events);
         }
-        // 先连接并写入互斥 AI 配置, 再启用鼠标组合。
+        if events.stopping(stop)? {
+            return Ok(());
+        }
         self.volume_wheel = Some(
-            match crate::volume_wheel::VolumeWheel::start(
-                self.volume_wheel_fwd,
-                self.volume_wheel_bwd,
-            ) {
-                Ok(service) => service,
-                Err(e) => {
-                    self.disconnect();
-                    return Err(e.context("启动滚轮调音量失败"));
-                }
-            },
+            crate::volume_wheel::VolumeWheel::start(self.volume_wheel_fwd, self.volume_wheel_bwd)
+                .map_err(|e| e.context("启动滚轮调音量失败"))?,
         );
         if self.volume_wheel_fwd || self.volume_wheel_bwd {
             log("滚轮调音量已启用：按住所选侧键，上滚增大、下滚减小；该键语音已关闭。此组合对所有鼠标生效。");
         }
-        log(&format!(
-            "已连接 ({}模式), 等待语音键...",
-            self.mode_label()
-        ));
-
         let mut last_count_log = 0.0f64;
         let mut last_bat_dbg_log = 0.0f64;
         let mut last_cb_total: usize = 0;
         let mut buf = [0u8; 64];
 
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
+        while !events.stopping(stop)? {
             let now = self.start.elapsed().as_secs_f64();
 
             // ---- 读取按键事件 (非阻塞, 先于音频读取, 避免长语音期间事件堆积) ----
             self.poll_consumer();
 
             // 周期探测只枚举; 候选稳定且退避结束后才尝试切换。
-            self.poll_link(stop, debug, log);
+            self.poll_link(stop, debug, events);
             if stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -683,7 +795,7 @@ impl Bridge {
             // 做完即清标志, 且顺手把 last_idle_arm 续上 (下一次就是 5 分钟后)。
             if self.need_post_connect_refresh
                 && self.current_path.is_some()
-                && now - self.last_audio >= crate::HOTKEY_IDLE_TIMEOUT
+                && now - self.voice.last_audio >= crate::HOTKEY_IDLE_TIMEOUT
                 && now - self.last_idle_arm >= 10.0
             {
                 self.need_post_connect_refresh = false;
@@ -701,7 +813,7 @@ impl Bridge {
             // (last_idle_arm 在 connect 成功时重置)。临时句柄握手、用完即丢,
             // 已持有的 audio/cmd 句柄不受影响。
             if self.current_path.is_some()
-                && now - self.last_audio >= IDLE_SILENCE
+                && now - self.voice.last_audio >= IDLE_SILENCE
                 && now - self.last_idle_arm >= IDLE_ARM_INTERVAL
             {
                 self.last_idle_arm = now;
@@ -726,62 +838,46 @@ impl Bridge {
                 }
             };
 
+            if events.stopping(stop)? {
+                break;
+            }
             match read_res {
                 Ok(n)
                     if n == 64
                         && buf[0] == crate::REPORT_ID
                         && buf[2] == crate::AUDIO_PAYLOAD_LEN =>
                 {
-                    if self.decoder.is_none() {
-                        match MsbcDecoder::new() {
-                            Ok(d) => {
-                                self.decoder = Some(d);
-                                log("检测到语音输入, 已启动音频解码。");
-                                self.audio_started = true;
-                            }
-                            Err(e) => log(&format!("解码器启动失败: {}", e)),
-                        }
-                    }
-                    if let Some(dec) = &mut self.decoder {
-                        match dec.decode_frame(&buf[3..60]) {
-                            Some(pcm) => {
-                                let mut samples = Vec::with_capacity(pcm.len() / 2);
-                                let mut i = 0;
-                                while i + 1 < pcm.len() {
-                                    samples.push(i16::from_le_bytes([pcm[i], pcm[i + 1]]));
-                                    i += 2;
-                                }
-                                sink(&samples);
-                                self.n_dec_ok += 1;
-                                self.fail_streak = 0;
-                            }
-                            None => {
-                                self.n_dec_fail += 1;
-                                self.fail_streak += 1;
-                                if self.fail_streak >= 2 {
-                                    self.fail_streak = 0;
-                                    match MsbcDecoder::new() {
-                                        Ok(d) => {
-                                            self.decoder = Some(d);
-                                            log("解码器重建以恢复 mSBC 帧同步");
-                                        }
-                                        Err(e) => log(&format!("解码器重建失败: {}", e)),
-                                    }
-                                }
-                            }
-                        }
-                    }
                     self.n_pkts += 1;
-                    self.last_audio = self.start.elapsed().as_secs_f64();
-                    self.session_open = true;
-                    self.auto_enter_sent = false;
-                    self.voice_ended_at = None;
-
-                    // 不同按键接管语音时先结束旧绑定; 松手后的拖尾仍沿用当前会话。
-                    self.start_hotkey_session(debug, log);
+                    let now = self.start.elapsed().as_secs_f64();
+                    if self
+                        .decoder
+                        .as_mut()
+                        .is_some_and(|decoder| self.voice.receive(decoder, &buf[3..60], now, sink))
+                    {
+                        self.n_dec_ok += 1;
+                        self.fail_streak = 0;
+                        if events.stopping(stop)? {
+                            break;
+                        }
+                        self.start_hotkey_session(debug, log);
+                    } else {
+                        self.n_dec_fail += 1;
+                        self.fail_streak += 1;
+                        if self.fail_streak >= 2 {
+                            self.fail_streak = 0;
+                            match MsbcDecoder::new() {
+                                Ok(d) => {
+                                    self.decoder = Some(d);
+                                    log("解码器重建以恢复 mSBC 帧同步");
+                                }
+                                Err(e) => log(&format!("解码器重建失败: {}", e)),
+                            }
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => {
+                    (events.link)(false);
                     log("鼠标连接中断, 已结束热键会话, 等待设备就绪...");
                     if let Some(path) = self.current_path.clone() {
                         self.link_retry
@@ -808,7 +904,7 @@ impl Bridge {
                         self.n_dec_fail,
                         q,
                         cb_delta,
-                        t - self.last_audio
+                        t - self.voice.last_audio
                     ));
                 }
             }
@@ -828,7 +924,7 @@ impl Bridge {
                                 self.battery_pct = Some(pct);
                                 self.battery_charging = charging;
                                 if changed {
-                                    battery_cb(pct, charging);
+                                    (events.battery)(pct, charging);
                                 }
                             } else if debug && t - last_bat_dbg_log >= 5.0 {
                                 // 调试用: 包到了但解析失败 (格式/阈值对不上), 打印前 24 字节,
@@ -854,22 +950,17 @@ impl Bridge {
             // 两个作用: ① 若固件不知何故丢了 AI 配置, 这里自愈;
             // ② 这款固件只在收到命令流量后才上报电池, 这一个单包大概率能把电量
             // 包"逗"出来, 且频率仅为"每次语音一次", 远够不上卡鼠标的量级。
-            if self.session_open
-                && self.start.elapsed().as_secs_f64() - self.last_audio > crate::HOTKEY_IDLE_TIMEOUT
+            if self.voice.open
+                && self.start.elapsed().as_secs_f64() - self.voice.last_audio
+                    > crate::HOTKEY_IDLE_TIMEOUT
             {
-                self.session_open = false;
-                self.apply_ai_config(debug, log);
-            }
-
-            // ---- 热键松开 (音频停止后) ----
-            if self.start.elapsed().as_secs_f64() - self.last_audio > crate::HOTKEY_IDLE_TIMEOUT
-                && self.finish_hotkey_session()
-            {
-                if debug {
-                    log("热键会话已结束");
+                self.voice.open = false;
+                if events.stopping(stop)? {
+                    break;
                 }
-                if self.auto_enter && self.voice_ended_at.is_none() {
-                    self.voice_ended_at = Some(Instant::now());
+                self.apply_ai_config(debug, log);
+                if self.finish_hotkey_session() && self.auto_enter {
+                    self.voice.pending_enter = Some(Instant::now());
                     if debug {
                         log(&format!(
                             "语音结束, {}秒后自动按 {}",
@@ -877,37 +968,22 @@ impl Bridge {
                         ));
                     }
                 }
+                self.voice.failed = false;
             }
-
-            // ---- 自动回车 ----
-            if self.auto_enter && !self.auto_enter_sent {
-                if let Some(end) = self.voice_ended_at {
-                    if end.elapsed().as_secs_f64() >= self.auto_enter_delay {
-                        self.auto_enter_sent = true;
-                        match self.auto_enter_mode.as_str() {
-                            "ctrl_enter" => crate::hotkey::inject_ctrl_enter(),
-                            _ => crate::hotkey::inject_enter(),
-                        }
-                        if debug {
-                            log(&format!("自动回车: {}", self.auto_enter_mode));
-                        }
-                    }
+            if events.stopping(stop)? {
+                break;
+            }
+            if self.voice.take_enter(stop, self.auto_enter_delay) {
+                match self.auto_enter_mode.as_str() {
+                    "ctrl_enter" => crate::hotkey::inject_ctrl_enter(),
+                    _ => crate::hotkey::inject_enter(),
+                }
+                if debug {
+                    log(&format!("自动回车: {}", self.auto_enter_mode));
                 }
             }
         }
 
-        // 退出时先卸载滚轮 hook, 再恢复 AI 键为默认 (禁用)。
-        self.volume_wheel.take();
-        self.disconnect();
-
-        if self.audio_started {
-            log(&format!("已处理 {} 个语音包。", self.n_pkts));
-        }
-        log(if stop.load(Ordering::SeqCst) {
-            "桥接已正常停止。"
-        } else {
-            "桥接已退出。"
-        });
         Ok(())
     }
 }
@@ -933,21 +1009,21 @@ mod tests {
 
     #[test]
     fn typeless_finish_sends_one_paired_toggle() {
-        let mut session = HotkeySession::default();
+        let mut session = VoiceSession::default();
         assert_eq!(
-            session.start(Some((0x08, true))),
+            session.start(VoiceBinding::Hotkey(0x08, true)),
             vec![HotkeyAction::Tap(0x08)]
         );
-        assert!(session.start(Some((0x08, true))).is_empty());
+        assert!(session.start(VoiceBinding::Hotkey(0x08, true)).is_empty());
         assert_eq!(session.finish(), Some(HotkeyAction::Tap(0x08)));
         assert_eq!(session.finish(), None);
     }
 
     #[test]
     fn held_key_is_released_on_finish() {
-        let mut session = HotkeySession::default();
+        let mut session = VoiceSession::default();
         assert_eq!(
-            session.start(Some((0x08, false))),
+            session.start(VoiceBinding::Hotkey(0x08, false)),
             vec![HotkeyAction::Press(0x08)]
         );
         assert_eq!(session.finish(), Some(HotkeyAction::Release(0x08)));
@@ -956,10 +1032,10 @@ mod tests {
 
     #[test]
     fn switching_keys_finishes_old_binding_first() {
-        let mut session = HotkeySession::default();
-        session.start(Some((0x08, false)));
+        let mut session = VoiceSession::default();
+        session.start(VoiceBinding::Hotkey(0x08, false));
         assert_eq!(
-            session.start(Some((0x04, true))),
+            session.start(VoiceBinding::Hotkey(0x04, true)),
             vec![HotkeyAction::Release(0x08), HotkeyAction::Tap(0x04)]
         );
         assert_eq!(session.finish(), Some(HotkeyAction::Tap(0x04)));
@@ -968,22 +1044,89 @@ mod tests {
     #[test]
     fn key_release_during_firmware_tail_keeps_hotkey_held() {
         // 松键事件先于音频拖尾结束到达: 保持按住, 由静默超时统一释放。
-        let mut session = HotkeySession::default();
-        session.start(Some((0x08, false)));
-        assert!(session.start(None).is_empty(), "拖尾期间不得提前释放");
+        let mut session = VoiceSession::default();
+        session.start(VoiceBinding::Hotkey(0x08, false));
+        assert!(
+            session.start(VoiceBinding::Tail).is_empty(),
+            "拖尾期间不得提前释放"
+        );
         assert_eq!(session.finish(), Some(HotkeyAction::Release(0x08)));
         assert_eq!(session.finish(), None);
     }
 
     #[test]
     fn switching_to_voice_only_releases_old_binding() {
-        let mut session = HotkeySession::default();
-        session.start(Some((0x08, true)));
+        let mut session = VoiceSession::default();
+        session.start(VoiceBinding::Hotkey(0x08, true));
         assert_eq!(
-            session.start(Some((0x04, false))),
-            vec![HotkeyAction::Tap(0x08), HotkeyAction::Press(0x04)]
+            session.start(VoiceBinding::VoiceOnly),
+            vec![HotkeyAction::Tap(0x08)]
         );
-        assert_eq!(session.finish(), Some(HotkeyAction::Release(0x04)));
+        assert_eq!(session.finish(), None);
+        session.start(VoiceBinding::Hotkey(0x08, false));
+        assert_eq!(
+            session.start(VoiceBinding::VoiceOnly),
+            vec![HotkeyAction::Release(0x08)]
+        );
+        assert_eq!(session.finish(), None);
+    }
+
+    #[test]
+    fn rejected_frames_do_not_open_or_extend_a_session() {
+        let mut session = VoiceSession::default();
+        let mut decoder = MsbcDecoder::new().unwrap();
+        let bad = [0; 57];
+        let good = &include_bytes!("../tests/data/msbc_frames.bin")[..57];
+        assert!(!session.receive(&mut decoder, &bad, 1.0, &mut |_| panic!()));
+        assert!(!session.open);
+        assert!(session.receive(&mut decoder, good, 2.0, &mut |s| assert_eq!(s.len(), 120)));
+        assert!(!session.receive(&mut decoder, &bad, 3.0, &mut |_| panic!()));
+        assert_eq!(session.last_audio, 2.0);
+    }
+
+    #[test]
+    fn stop_cancels_due_enter_and_normal_send_is_once_only() {
+        let stop = AtomicBool::new(true);
+        let mut session = VoiceSession {
+            pending_enter: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(!session.take_enter(&stop, 0.0));
+        stop.store(false, Ordering::SeqCst);
+        assert!(!session.take_enter(&stop, 0.0));
+        session.pending_enter = Some(Instant::now());
+        assert!(session.take_enter(&stop, 0.0));
+        assert!(!session.take_enter(&stop, 0.0));
+    }
+
+    #[test]
+    fn stream_failure_stops_even_without_audio_input() {
+        let stop = AtomicBool::new(false);
+        let events = BridgeEvents {
+            log: &|_| {},
+            battery: &|_, _| {},
+            link: &|_| {},
+            output_error: &|| Some("endpoint offline".into()),
+        };
+        assert!(events
+            .stopping(&stop)
+            .unwrap_err()
+            .to_string()
+            .contains("endpoint offline"));
+        stop.store(true, Ordering::SeqCst);
+        assert!(events.stopping(&stop).unwrap());
+    }
+
+    #[test]
+    fn new_audio_supersedes_pending_enter() {
+        let mut session = VoiceSession {
+            pending_enter: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut decoder = MsbcDecoder::new().unwrap();
+        let frame = &include_bytes!("../tests/data/msbc_frames.bin")[..57];
+        assert!(session.receive(&mut decoder, frame, 1.0, &mut |_| {}));
+        assert!(!session.take_enter(&AtomicBool::new(false), 0.0));
     }
 
     #[test]

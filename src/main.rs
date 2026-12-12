@@ -23,14 +23,5 @@ fn main() {
         }
     }
 
-    // 核心模块的诊断日志输出到调试控制台; GUI 使用自身日志框。
-    simplelog::TermLogger::init(
-        simplelog::LevelFilter::Info,
-        simplelog::Config::default(),
-        simplelog::TerminalMode::Mixed,
-        simplelog::ColorChoice::Auto,
-    )
-    .ok();
-
     mousemic_rs::gui::run(autostart);
 }

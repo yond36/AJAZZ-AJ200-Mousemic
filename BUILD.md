@@ -31,7 +31,7 @@ mSBC 解码**不再依赖 `libsbc.dll`，也不用 `mini_sbc` crate**。实现�
 解码参数（HFP 标准 mSBC）：8 子带 / 15 块 / 16kHz / 单声道 / 16-bit，
 每帧 **57 字节** mSBC（含 0xAD 同步字 + CRC8）→ **240 字节** s16le PCM（120 样本）。
 
-**无需分发任何 DLL**，`target/release/MouseMic.exe` 即为完整可发布文件
+**运行解码器无需外部 DLL**。发布 `target/release/MouseMic.exe` 时请同时提供 §9 所列的许可证与对应源码
 （仅当使用 Interception 热键驱动时才需要额外把 `interception.dll` 放到 exe 同目录，见 §5）。
 
 ## 3. 构建 / 测试命令
@@ -39,18 +39,19 @@ mSBC 解码**不再依赖 `libsbc.dll`，也不用 `mini_sbc` crate**。实现�
 ```sh
 # 在仓库根目录执行（无需 cd）
 # 构建 GUI 应用（native-windows-gui）
-cargo build --release                  # 产物 target/release/MouseMic.exe
-cargo test                             # 核心模块、GUI 与 golden 向量测试
+cargo build --locked --release         # 产物 target/release/MouseMic.exe
+cargo test --locked                    # 核心模块、GUI 与 golden 向量测试
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-编译目标：`x86_64-pc-windows-msvc`。需要 Rust 1.82+。
+编译目标：`x86_64-pc-windows-msvc`。需要 Rust 1.88+。
 
 **测试内容**：
 - 单元测试覆盖设备与 HID 匹配、激活取消、mSBC 坏帧与截断输入、
   热键会话与链路切换、配置采集、GUI 运行代次隔离及热键选项兼容性；
   还包含 AI 配置覆盖握手状态及写入失败回归测试，以及侧键音量的双键交错、
   滚轮余量、点击回放判定、断连重置及配置互斥。
+- 模拟测试覆盖停止时取消回车、仅语音接管、坏帧不启动会话、组合键部分失败、音频错误传递、配置备份和系统通知重置手势。
 - 手势状态测试不注入系统输入，不能替代实体鼠标验证。
 - 集成测试 2 个（`tests/golden.rs`）：
   - `decode_golden_vectors`：用 vendored sbc 解码 `tests/data/msbc_frames.bin`（240 帧，
@@ -91,7 +92,9 @@ src/
 ├── config.rs        JSON 配置 (mousemic_gui.json，向后兼容旧配置) + 注册表自启；
 │                    前进/后退独立 AI 开关 (ai_fwd/ai_bwd，仅语音模式)
 ├── devices.rs       AJ200 系列 PID 白名单设备注册表（21 个 PID / 22 条记录）
-├── gui.rs           native-windows-gui 双栏面板 + 系统托盘├── gui_theme.rs     GDI 原生控件主题、主次按钮与高对比度回退├── single_instance.rs  命名互斥量 (Global\mousemic_single) 防多开
+├── gui.rs           native-windows-gui 双栏面板 + 系统托盘
+├── gui_theme.rs     GDI 原生控件主题、主次按钮与高对比度回退
+├── single_instance.rs  命名互斥量 (Global\mousemic_single) 防多开
 ├── dialog.rs        MessageBox 错误弹窗 + panic hook（发布版无控制台时兜底）
 └── error.rs         anyhow 错误别名
 
@@ -218,6 +221,8 @@ GUI 启动后按住鼠标语音键却无声，按优先级排查：
 ## 9. 发布
 
 - `cargo build --release` 产物 `target/release/MouseMic.exe`（静态链接 sbc，内嵌多尺寸应用图标，无图标 DLL 依赖）。
-- 发布包 = exe + 可选 `interception.dll`（仅用 Interception 驱动时）+
-  `RELEASE_NOTES_v*.md`（版本说明，`release/` 目录有历史归档）。
+- 每份二进制发布包附带 `vendor/sbc/NOTICE` 和 `vendor/sbc/LICENSE.LGPL`，并在发布页明确说明程序静态链接了经修改的 BlueZ sbc，库及其使用受 LGPL-2.1-or-later 约束。
+- 同一下载位置提供构建该二进制的完整对应源码。包含 `Cargo.toml`、`Cargo.lock`、`build.rs`、`src/`、`assets/`、`vendor/sbc/`、`tests/` 和构建文档，保留第三方版权与修改声明。不要放入个人配置、备份或本地编译缓存。
+- 如需修改并重新链接解码器，解压对应源码，按 §1 配置工具链，修改 `vendor/sbc/` 后在源码根目录运行 `cargo build --locked --release`。`build.rs` 会重编译并静态链接库，生成新的 `target/release/MouseMic.exe`。可用 `cargo test --locked` 检查解码行为。
+- `interception.dll` 仅 Interception 模式需要，使用者可自行安装驱动并将 DLL 放在程序目录。历史版本说明见 `release/`。
 - 配置在 exe 同目录的 `mousemic_gui.json`（自动生成，与 Python 版 schema 兼容）。

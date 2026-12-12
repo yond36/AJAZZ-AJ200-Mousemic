@@ -13,14 +13,52 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const BUFFER_FRAMES: usize = 960;
+const MAX_PCM_SAMPLES: usize = 32_000; // 约 2 秒 @16k
+
+// 必须看完所有候选，后面的完整名称可能比前面的子串匹配更准确。
+fn select_output<T>(
+    name: &str,
+    devices: impl IntoIterator<Item = (String, T)>,
+) -> anyhow::Result<(String, T)> {
+    if name.trim().is_empty() {
+        return Err(anyhow!("输出设备名称不能为空"));
+    }
+    let lower = name.to_ascii_lowercase();
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for (candidate, device) in devices {
+        if candidate.eq_ignore_ascii_case(name) {
+            exact.push((candidate, device));
+        } else if candidate.to_ascii_lowercase().contains(&lower) {
+            partial.push((candidate, device));
+        }
+    }
+    let mut matches = if exact.is_empty() { partial } else { exact };
+    match matches.len() {
+        0 => Err(anyhow!(
+            "找不到输出设备 '{}' (请在界面中刷新音频设备列表)",
+            name
+        )),
+        1 => Ok(matches.pop().unwrap()),
+        _ => {
+            let names: Vec<_> = matches.iter().map(|(n, _)| n.as_str()).collect();
+            Err(anyhow!(
+                "输出设备 '{}' 匹配不唯一 ({}), 请使用唯一的完整设备名",
+                name,
+                names.join("、")
+            ))
+        }
+    }
+}
+
 /// 一阶线性重采样器 (带 1 样本预读), 输入率 -> 输出率。
 ///
 /// 设计: `pos` 记录"当前输出样本对应的输入浮点位置", 每产出一个输出样本推进 `step`
 /// (= in_rate/out_rate) 个输入位置; 跨过整数边界时从 `src` 拉取下一个输入样本。输入
 /// 不足 (src 返回 None) 时补 0, 表现为静音, 不会因断流而崩溃。
 struct LinearResampler {
-    in_rate: f64,
-    out_rate: f64,
+    step: f64,
     pos: f64,
     idx: u64,
     cur: f64,
@@ -31,8 +69,7 @@ struct LinearResampler {
 impl LinearResampler {
     fn new(in_rate: u32, out_rate: u32) -> Self {
         LinearResampler {
-            in_rate: in_rate as f64,
-            out_rate: out_rate as f64,
+            step: in_rate as f64 / out_rate as f64,
             pos: 0.0,
             idx: 0,
             cur: 0.0,
@@ -41,22 +78,15 @@ impl LinearResampler {
         }
     }
 
-    /// 产出 `out_frames` 个输出样本写入 `out`。
-    /// `src` 在需要下一个输入样本时被调用, 返回 None 表示输入已枯竭 (补 0)。
-    fn process(
-        &mut self,
-        out_frames: usize,
-        src: &mut dyn FnMut() -> Option<f64>,
-        out: &mut [f64],
-    ) {
-        let step = self.in_rate / self.out_rate;
+    /// `src` 在需要下一个输入样本时被调用, 返回 None 表示输入已枯竭 (补静音)。
+    fn process(&mut self, mut src: impl FnMut() -> Option<f64>, out: &mut [f64]) {
         // 预热预读样本: 否则首个输出样本恒为 0 (nxt 从 0 开始), 造成起点毛刺。
         if !self.primed {
             self.nxt = src().unwrap_or(0.0);
             self.primed = true;
         }
-        for sample in out.iter_mut().take(out_frames) {
-            self.pos += step;
+        for sample in out {
+            self.pos += self.step;
             while self.pos >= (self.idx + 1) as f64 {
                 self.idx += 1;
                 self.cur = self.nxt;
@@ -70,9 +100,28 @@ impl LinearResampler {
 
 struct AudioState {
     pcm_in: Mutex<VecDeque<i16>>, // 桥接侧写入的 16k mono 输入
-    resampler: Mutex<LinearResampler>,
-    out_channels: usize,
     callback_count: AtomicUsize,
+    pending_error: Mutex<Option<cpal::StreamError>>,
+}
+
+impl AudioState {
+    fn new() -> Self {
+        Self {
+            pcm_in: Mutex::new(VecDeque::with_capacity(MAX_PCM_SAMPLES)),
+            callback_count: AtomicUsize::new(0),
+            pending_error: Mutex::new(None),
+        }
+    }
+
+    fn record_error(&self, error: cpal::StreamError) {
+        // 后续错误可能只是首个故障的结果，保留首个未读错误。
+        self.pending_error.lock().unwrap().get_or_insert(error);
+    }
+
+    fn take_error(&self) -> Option<String> {
+        let error = self.pending_error.lock().unwrap().take()?;
+        Some(format!("音频输出流错误: {error}"))
+    }
 }
 
 pub struct AudioOutput {
@@ -87,61 +136,42 @@ impl AudioOutput {
     /// `device_name`: None = 系统默认输出 (扬声器试听); Some("CABLE Input") = 匹配虚拟声卡。
     pub fn new(device_name: Option<&str>, in_rate: u32) -> anyhow::Result<Self> {
         let host = cpal::default_host();
-        let device = if let Some(name) = device_name {
-            let lower = name.to_ascii_lowercase();
-            let found = host
+        let (dev_name, device) = if let Some(name) = device_name {
+            let devices = host
                 .output_devices()
                 .map_err(|e| anyhow!("枚举输出设备失败: {}", e))?
-                .find(|d| {
-                    d.name()
-                        .map(|n| n.to_ascii_lowercase().contains(&lower))
-                        .unwrap_or(false)
-                });
-            match found {
-                Some(d) => d,
-                None => {
-                    return Err(anyhow!(
-                        "找不到输出设备 '{}' (请在界面中刷新音频设备列表)",
-                        name
-                    ))
-                }
-            }
+                .filter_map(|device| Some((device.name().ok()?, device)));
+            select_output(name, devices)?
         } else {
-            host.default_output_device()
-                .ok_or_else(|| anyhow!("没有默认输出设备"))?
+            let device = host
+                .default_output_device()
+                .ok_or_else(|| anyhow!("没有默认输出设备"))?;
+            let name = device.name().unwrap_or_else(|_| "<未知设备>".to_string());
+            (name, device)
         };
-
-        let dev_name = device.name().unwrap_or_else(|_| "<未知设备>".to_string());
 
         let default_cfg = device
             .default_output_config()
             .map_err(|e| anyhow!("获取设备默认配置失败: {}", e))?;
         let out_rate = default_cfg.sample_rate().0;
-        let out_channels = default_cfg.channels() as usize;
-
         // 用 20ms 定长缓冲 (960 frames @48kHz): 比 Default 回调频繁,
         // 避免 Default 的巨量缓冲导致"填充一次后长时间静音"。
         // 480 在部分机器 WASAPI 共享模式下会建流成功但不触发回调, 960 更稳。
         let config = StreamConfig {
-            channels: out_channels as u16,
+            channels: default_cfg.channels(),
             sample_rate: SampleRate(out_rate),
-            buffer_size: BufferSize::Fixed(960),
+            buffer_size: BufferSize::Fixed(BUFFER_FRAMES as u32),
         };
 
-        let state = Arc::new(AudioState {
-            pcm_in: Mutex::new(VecDeque::new()),
-            resampler: Mutex::new(LinearResampler::new(in_rate, out_rate)),
-            out_channels,
-            callback_count: AtomicUsize::new(0),
-        });
-        let cb_state = state.clone();
+        let state = Arc::new(AudioState::new());
+        let resampler = LinearResampler::new(in_rate, out_rate);
 
         // 用 DEVICE 默认格式构建流: Windows/WASAPI 绝大多数为 f32, 故统一走 f32 回调。
         let stream = if default_cfg.sample_format() == cpal::SampleFormat::F32 {
-            Self::build::<f32>(&device, &config, cb_state.clone())?
+            Self::build::<f32>(&device, &config, state.clone(), resampler)?
         } else {
             // 极少数仅支持 i16 的设备: 退回 i16 回调。
-            Self::build::<i16>(&device, &config, cb_state.clone())?
+            Self::build::<i16>(&device, &config, state.clone(), resampler)?
         };
 
         stream
@@ -159,19 +189,25 @@ impl AudioOutput {
         device: &cpal::Device,
         config: &StreamConfig,
         state: Arc<AudioState>,
+        mut resampler: LinearResampler,
     ) -> anyhow::Result<Stream>
     where
         T: cpal::Sample + cpal::SizedSample + cpal::FromSample<f32>,
     {
+        let error_state = state.clone();
+        let channels = config.channels as usize;
+        // FnMut 独占重采样器和工作区，不与桥接线程共享。
+        let mut scratch = [0.0; BUFFER_FRAMES];
         device
             .build_output_stream(
                 config,
                 move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                     state.callback_count.fetch_add(1, Ordering::Relaxed);
-                    Self::fill::<T>(data, &state);
+                    Self::fill(data, channels, &state, &mut resampler, &mut scratch);
                 },
                 move |err| {
                     log::error!("音频输出流错误: {}", err);
+                    error_state.record_error(err);
                 },
                 None,
             )
@@ -185,45 +221,40 @@ impl AudioOutput {
     }
 
     /// cpal 回调: 从输入队列取 16k mono 样本, 重采样后写入多声道缓冲。
-    fn fill<T>(data: &mut [T], state: &AudioState)
-    where
+    fn fill<T>(
+        data: &mut [T],
+        channels: usize,
+        state: &AudioState,
+        resampler: &mut LinearResampler,
+        scratch: &mut [f64],
+    ) where
         T: cpal::Sample + cpal::FromSample<f32>,
     {
-        let out_channels = state.out_channels;
-        let frames = data.len() / out_channels;
-        let mut out_buf = vec![0.0f64; frames];
-
-        {
-            let mut pcm_in = state.pcm_in.lock().unwrap();
-            let mut resampler = state.resampler.lock().unwrap();
-            let pcm = &mut *pcm_in;
-            let r = &mut *resampler;
-            // 闭包从 i16 队列取样本并归一化到 [-1,1]; 队列空时返回 None (补静音)。
-            let mut src = || pcm.pop_front().map(|s| s as f64 / 32768.0);
-            r.process(frames, &mut src, &mut out_buf);
-        }
-
-        // cpal 的 Sample trait 要求归一化范围 [-1, 1]; FromSample<f32> 对 f32 是恒等,
-        // 对 i16 会自动 * i16::MAX + saturating cast。这里直接传归一化值即可,
-        // 不要先 * 32767 (否则 f32 路径会把远超 1 的值塞给 WASAPI, 被 clip 成满音量失真)。
-        for i in 0..frames {
-            let s = out_buf[i].clamp(-1.0, 1.0) as f32;
-            for c in 0..out_channels {
-                data[i * out_channels + c] = T::from_sample(s);
+        // 实际回调长度可能超过请求值。分块复用工作区，不在音频线程扩容。
+        for block in data.chunks_mut(scratch.len() * channels) {
+            let mono = &mut scratch[..block.len() / channels];
+            {
+                let mut pcm = state.pcm_in.lock().unwrap();
+                resampler.process(|| pcm.pop_front().map(|s| s as f64 / 32768.0), mono);
+            }
+            // 释放队列锁后，每帧只转换一次归一化样本，再复制到各声道。
+            for (frame, &sample) in block.chunks_exact_mut(channels).zip(mono.iter()) {
+                frame.fill(T::from_sample(sample.clamp(-1.0, 1.0) as f32));
             }
         }
     }
 
     /// 桥接侧调用: 写入一批 16k mono i16 PCM。
     pub fn push_pcm(&self, samples: &[i16]) {
-        let mut g = self.state.pcm_in.lock().unwrap();
-        // 限制队列长度, 防止断流后无限堆积 (约 2 秒 @16k)
-        const MAX: usize = 32000;
-        for &s in samples {
-            if g.len() < MAX {
-                g.push_back(s);
-            }
-        }
+        let mut pcm = self.state.pcm_in.lock().unwrap();
+        let available = MAX_PCM_SAMPLES - pcm.len();
+        pcm.extend(samples.iter().take(available).copied());
+    }
+
+    /// 取走首个未读的 CPAL 运行时错误。桥接循环应在无 PCM 输入时也轮询，
+    /// 收到 Some 后走正常停机清理流程。读取错误不会恢复输出流。
+    pub fn take_error(&self) -> Option<String> {
+        self.state.take_error()
     }
 
     /// 实际选用的输出设备名 (供 GUI/日志显示, 确认音频真的推到了预期设备)。
@@ -240,5 +271,98 @@ impl AudioOutput {
             self.state.pcm_in.lock().unwrap().len(),
             self.state.callback_count.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(query: &str, names: &[&str]) -> anyhow::Result<usize> {
+        let devices = names.iter().enumerate().map(|(i, n)| (n.to_string(), i));
+        select_output(query, devices).map(|(_, i)| i)
+    }
+
+    #[test]
+    fn exact_name_wins_even_after_multiple_partial_matches() {
+        let names = ["CABLE Input A", "CABLE Input B", "CABLE Input"];
+        assert_eq!(select("cable input", &names).unwrap(), 2);
+        assert_eq!(select("input B", &names).unwrap(), 1);
+    }
+
+    #[test]
+    fn ambiguous_or_missing_names_never_choose_an_output() {
+        let names = ["CABLE Input A", "CABLE Input B"];
+        let error = select("cable", &names).unwrap_err().to_string();
+        assert!(error.contains("不唯一"));
+        assert!(names.iter().all(|name| error.contains(*name)));
+        assert!(select("CABLE", &["CABLE", "CABLE"]).is_err());
+        assert!(select("speaker", &names).is_err());
+        assert!(select("", &["CABLE"]).is_err());
+        assert!(select("  ", &["CABLE  Input"]).is_err());
+    }
+
+    #[test]
+    fn first_pending_stream_error_is_taken_once() {
+        let state = AudioState::new();
+        assert_eq!(state.take_error(), None);
+        state.record_error(cpal::StreamError::DeviceNotAvailable);
+        state.record_error(
+            cpal::BackendSpecificError {
+                description: "secondary".into(),
+            }
+            .into(),
+        );
+        let first = state.take_error().unwrap();
+        assert!(first.contains(&cpal::StreamError::DeviceNotAvailable.to_string()));
+        assert_eq!(state.take_error(), None);
+        state.record_error(
+            cpal::BackendSpecificError {
+                description: "later".into(),
+            }
+            .into(),
+        );
+        assert!(state.take_error().unwrap().contains("later"));
+    }
+
+    #[test]
+    fn f32_stereo_interpolates_across_blocks_and_fades_to_silence() {
+        let state = AudioState::new();
+        state.pcm_in.lock().unwrap().extend([16384, -16384]);
+        let mut resampler = LinearResampler::new(16_000, 48_000);
+        let mut out = [f32::NAN; 20];
+        AudioOutput::fill(&mut out, 2, &state, &mut resampler, &mut [0.0; 4]);
+        let expected = [
+            1.0 / 6.0,
+            1.0 / 3.0,
+            0.5,
+            1.0 / 6.0,
+            -1.0 / 6.0,
+            -0.5,
+            -1.0 / 3.0,
+            -1.0 / 6.0,
+            0.0,
+            0.0,
+        ];
+        for (frame, sample) in out.chunks_exact(2).zip(expected) {
+            assert_eq!(frame[0], frame[1]);
+            assert!((frame[0] - sample).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn i16_preserves_full_scale_and_lookahead_across_callbacks() {
+        let state = AudioState::new();
+        state
+            .pcm_in
+            .lock()
+            .unwrap()
+            .extend([i16::MIN, 0, i16::MAX, -123]);
+        let mut resampler = LinearResampler::new(16_000, 16_000);
+        let mut scratch = [0.0; 3];
+        let mut out = [1i16; 5];
+        AudioOutput::fill(&mut out[..2], 1, &state, &mut resampler, &mut scratch);
+        AudioOutput::fill(&mut out[2..], 1, &state, &mut resampler, &mut scratch);
+        assert_eq!(out, [i16::MIN, 0, i16::MAX, -123, 0]);
     }
 }

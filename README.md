@@ -31,6 +31,15 @@
 - 此功能随桥接服务启停，目前仍需鼠标连接及音频输出初始化成功。断连时会清除按住状态和待处理动作；桥接等待重连期间，音量监听仍保持运行。
 - 音量组合对电脑连接的**所有鼠标**生效，不能限定为 AJAZZ。音量及补发点击使用 Windows SendInput，不随语音热键的驱动选项切换；权限较高的应用可能拒绝补发输入。
 
+- 切换输入桌面、锁屏、会话切换或拔下任一鼠标时，收到系统通知后会取消当前组合。若系统漏发抬起事件且没有相关通知，重新按下并松开对应侧键即可恢复普通滚动。
+
+## 连接与故障恢复
+
+- 启动时若鼠标尚未连接，程序会等待并定期探测。首次连接成功后才启用侧键音量监听。等待期间可随时停止。
+- 虚拟麦克风优先使用完整设备名。只有一个设备匹配时才允许使用部分名称。若输出流报错，程序会停止桥接并记录错误。确认目标设备可用后，请重新启动桥接。
+- 切换到仅语音键会结束上一枚键的热键联动。只有收到解码成功的音频并成功完成热键会话后，才会按设置自动发送。停止和断连会取消待发回车。
+- 设置保存在程序目录下的 `mousemic_gui.json`。配置异常时会显示主窗口并暂停自动启动。解析失败的文件会在下次保存前备份为 `mousemic_gui.json.<进程号>.<序号>.bak`。若原文件不可读取，请先修复读取问题，再重启程序。
+
 ## 支持设备
 
 AJ200 系列（仅列主要型号，完整列表见 `src/devices.rs`）：
@@ -51,7 +60,7 @@ AJ200 系列（仅列主要型号，完整列表见 `src/devices.rs`）：
 - [VB-CABLE](https://vb-audio.com/Cable/index.htm)（虚拟麦克风模式需要）
 - [Interception](https://github.com/oblitum/Interception)（可选，仅当模拟按键在特定程序中失效时需要）。界面选择 `interception` 后，启动桥接前会检查 `MouseMic.exe` 同目录下的 `interception.dll`；缺少时弹窗提示并取消启动，也可改选 `sendinput`。
 
-> 注：Rust 版本需 1.82+（构建用）。
+> 注：Rust 版本需 1.88+（构建用）。
 
 ## 下载
 
@@ -60,10 +69,10 @@ AJ200 系列（仅列主要型号，完整列表见 `src/devices.rs`）：
 ## 构建
 
 ```bash
-# 需要 Rust 1.82+ 和 MSVC 编译工具链
+# 需要 Rust 1.88+ 和 MSVC 编译工具链
 git clone https://github.com/yond36/AJAZZ-AJ200-Mousemic.git
 cd AJAZZ-AJ200-Mousemic
-cargo build --release
+cargo build --locked --release
 ```
 
 产物：`target/release/MouseMic.exe`，双击打开 GUI。应用始终包含图形界面；开机自启由界面设置，注册表使用 `--autostart` 参数启动。图标已嵌入程序，无需额外携带图片文件。
@@ -79,6 +88,6 @@ cargo build --release
 - **GUI**：native-windows-gui（Win32 原生控件 + GDI 系统字体）
 - **托盘提醒**：Shell_NotifyIconW 气泡（NIF_INFO）
 
-## License
+## 许可证
 
-MIT
+MouseMic 自有代码使用 MIT 许可证。程序静态链接了经修改的 BlueZ sbc，库及其使用受 LGPL-2.1-or-later 约束。见 [第三方声明](vendor/sbc/NOTICE)、[LGPL 全文](vendor/sbc/LICENSE.LGPL) 和 [源码及重新链接说明](BUILD.md#9-发布)。

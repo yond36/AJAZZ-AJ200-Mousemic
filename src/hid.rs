@@ -431,6 +431,27 @@ pub fn connect_audio(
         .find_map(|candidate| connect_candidate(api, candidate, &stop, debug, log))
 }
 
+fn related_interface(
+    api: &HidApi,
+    pid: u16,
+    container: [u8; 16],
+    page: u16,
+    usage: Option<u16>,
+) -> Option<HidDevice> {
+    api.device_list()
+        .filter(|device| {
+            device.vendor_id() == VID
+                && device.product_id() == pid
+                && device.usage_page() == page
+                && usage.is_none_or(|value| device.usage() == value)
+        })
+        .find_map(|device| open_related(api, device.path().to_string_lossy().as_ref(), container))
+}
+
+pub(crate) fn consumer_for_audio(api: &HidApi, audio: &HidDevice, pid: u16) -> Option<HidDevice> {
+    related_interface(api, pid, container_id(audio)?, 0x000C, Some(0x0001))
+}
+
 pub(crate) fn connect_candidate(
     api: &HidApi,
     candidate: &AjazzDevice,
@@ -462,18 +483,8 @@ pub(crate) fn connect_candidate(
             return None;
         }
     };
-    let related = |usage_page, usage: Option<u16>| {
-        api.device_list()
-            .filter(|device| {
-                device.vendor_id() == VID
-                    && device.product_id() == candidate.product_id
-                    && device.usage_page() == usage_page
-                    && usage.is_none_or(|value| device.usage() == value)
-            })
-            .find_map(|device| {
-                open_related(api, device.path().to_string_lossy().as_ref(), container)
-            })
-    };
+    let related =
+        |page, usage| related_interface(api, candidate.product_id, container, page, usage);
     let control = related(0xFFA0, None);
     let consumer = related(0x000C, Some(0x0001));
     let battery = related(0xFFA0, Some(0x0002));
@@ -529,7 +540,11 @@ pub fn live_link(
 ) -> Option<AjazzDevice> {
     priority_order(api, wired_pids, wireless_pids, None)
         .into_iter()
-        .find(|d| arm_mouse(api, Some(d.product_id)).is_some())
+        .find(|d| {
+            open_by_path(api, &d.path)
+                .and_then(|audio| arm_for_audio(api, &audio, d.product_id, &AtomicBool::new(false)))
+                .is_some()
+        })
 }
 
 /// 轻量最优链路: 纯本机枚举, 不写固件、不阻塞, 供主循环周期探测用。

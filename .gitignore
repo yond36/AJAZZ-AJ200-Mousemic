@@ -20,6 +20,8 @@ Thumbs.db
 
 # Config (contains local paths)
 mousemic_gui.json
+mousemic_gui.json.*.bak
+mousemic_gui.json.*.tmp
 
 # Local release build output
 /release/
